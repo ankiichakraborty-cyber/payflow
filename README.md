@@ -1,92 +1,102 @@
-# PayFlow — Secure Payments Webhook Service
+# PayFlow
 
 ![CI](https://github.com/ankiichakraborty-cyber/payflow/actions/workflows/ci.yml/badge.svg)
 
-A backend service that creates payment orders and processes payment-provider webhooks
-**reliably and securely**, built with an **agentic, AI-assisted workflow** (see [`AGENT.md`](AGENT.md)).
+A small backend service for payment orders and payment webhooks, written in TypeScript on Node.js.
 
-**Stack:** Node.js · TypeScript · Express · SQL Server / Azure SQL · OAuth 2.0 / OIDC (JWT) ·
-Azure Service Bus · Vitest + Supertest · Docker · GitHub Actions · Azure App Service
+I built this to get hands-on with the parts of backend work I hadn't done properly before in my MERN projects:
+SQL Server instead of MongoDB, OAuth tokens instead of homemade login, webhooks that can arrive twice or out of order,
+and moving slow work onto a queue. I also wanted to practise working *with* AI coding agents in a disciplined way,
+so the repo has an [`AGENT.md`](AGENT.md) with the rules the agents had to follow.
 
-## Architecture
+## What it does
+
+- `POST /api/payments` creates a payment order, `GET /api/payments` and `GET /api/payments/:id` read them back
+- every `/api` route needs an OAuth 2.0 / OIDC access token (e.g. from Microsoft Entra ID or Auth0), with `payments.read` / `payments.write` scopes
+- you can only see your own orders. Asking for someone else's returns 404, so you can't even tell it exists
+- `POST /webhooks/payments` takes events from the payment provider (Razorpay-style HMAC signature)
+- the webhook stores the event id, puts the event on a queue and replies straight away; a worker updates the order afterwards
+- the same event sent twice is only processed once
+- money is stored as an integer in paise, not a decimal
+
+## Two things worth knowing
+
+The webhook signature has to be checked against the **raw bytes** the provider sent. If you parse the JSON first
+and stringify it again, you don't get exactly the same string, so the check fails. That's why the webhook router
+is mounted before `express.json()` in `app.ts`.
+
+The other one is ordering. A provider can send `payment.captured` and then a late `payment.authorized`.
+If you just apply events in the order they arrive, the payment goes backwards. So there's a small state machine
+in `services/paymentEventProcessor.ts` that only allows forward moves.
+
+## How it fits together
 
 ```
- Client app ──(OAuth 2.0 bearer token)──► REST API  /api/payments ──► SQL Server / Azure SQL
-                                              ▲                              ▲
- Payment provider ──(signed webhook)──► /webhooks/payments                   │
-                                              │ 1. verify HMAC signature     │
-                                              │ 2. validate + store event id │
-                                              │ 3. enqueue, return 202 fast  │
-                                              ▼                              │
-                                     Azure Service Bus queue ──► Worker ─────┘
-                                       (retries + dead-letter)    applies payment state machine
+client ── bearer token ──► /api/payments ───────────────► SQL Server / Azure SQL
+                                                              ▲
+provider ── signed webhook ──► /webhooks/payments             │
+                                   │ check signature           │
+                                   │ save event id             │
+                                   ▼                           │
+                           Azure Service Bus ──► worker ───────┘
+                           (retries, dead-letter)
 ```
 
-## Features
+Locally there's an in-memory queue so you don't need an Azure account to run it.
 
-| Area | What it does |
-|---|---|
-| REST API design | `POST/GET /api/payments`, `GET /api/payments/:id` with `Location` headers, consistent JSON errors |
-| Data model | `PaymentOrders` and `WebhookEvents` tables with constraints and indexes ([`schema.sql`](src/db/schema.sql)) |
-| OAuth 2.0 / OIDC | JWT access tokens verified against the provider's JWKS: signature, issuer, audience, expiry and scopes (`payments.read`, `payments.write`) |
-| Authorisation | Users only see their own orders (404 for others, so ids can't be probed) |
-| Webhook security | HMAC-SHA256 signature on the raw body, constant-time comparison, payload validation, size limit |
-| Idempotency | Provider event id stored as primary key: duplicate deliveries are acknowledged, not reprocessed |
-| Message-driven processing | Webhook enqueues and returns 202; a background worker processes events |
-| Reliability | Retries and dead-lettering; state machine ignores out-of-order events (a captured payment can't go back to authorised) |
-| Security hygiene | Parameterised SQL only, zod validation everywhere, Helmet headers, no stack traces to clients, integer money |
-| Testing | 25 unit + integration tests, including auth failures, tampered webhooks, duplicates and dead-letters |
-| CI/CD | GitHub Actions: type-check → test → build → Docker image → deploy to Azure App Service on `main` |
-
-## Run it locally
+## Running it
 
 ```bash
 npm install
-cp .env.example .env          # fill in values
-docker compose up -d          # local SQL Server
-npm run migrate               # create tables
-npm run dev                   # API on http://localhost:3000
-npm test                      # run the test suite (no database needed)
+cp .env.example .env
+docker compose up -d     # SQL Server in Docker
+npm run migrate
+npm run dev
 ```
 
-With `QUEUE_DRIVER=memory`, webhook events are processed inside the API process.
-For Azure Service Bus set `QUEUE_DRIVER=servicebus` and run `npm run dev:worker` as a second process.
+Tests don't need a database or Azure:
 
-### Try a webhook
+```bash
+npm test
+```
+
+To send a test webhook:
 
 ```bash
 BODY='{"id":"evt_1","type":"payment.captured","data":{"paymentId":"<order-id>"},"createdAt":"2026-12-18T10:00:00Z"}'
 SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | cut -d' ' -f2)
-curl -X POST localhost:3000/webhooks/payments -H "Content-Type: application/json" -H "x-payflow-signature: $SIG" -d "$BODY"
+curl -X POST localhost:3000/webhooks/payments \
+  -H "Content-Type: application/json" -H "x-payflow-signature: $SIG" -d "$BODY"
 ```
 
-## Deploying to Azure
+## How I used AI on this
 
-1. Create an **Azure SQL Database**, an **Azure Service Bus** namespace with a `payment-events` queue
-   (enable duplicate detection), and an **App Service** (Node 22).
-2. Register the API in **Microsoft Entra ID**, expose scopes `payments.read` and `payments.write`,
-   and set the `OIDC_*` app settings.
-3. In the GitHub repo, add variable `AZURE_WEBAPP_NAME` and secret `AZURE_WEBAPP_PUBLISH_PROFILE`.
-   Every push to `main` then deploys automatically after tests pass.
+I used Claude and Cursor to write a lot of the first drafts, especially the tests and the SQL repository.
+`AGENT.md` is what I gave them: where code goes, security rules, and what every change needs tests for.
+The checklist at the bottom of that file is what the output gets reviewed against before it's kept:
+no string-built SQL, signature checked before parsing, and tests that assert real status codes and database state
+rather than just "no error".
 
-## Project structure
+## Not done yet / known gaps
+
+- [ ] no rate limiting on the webhook endpoint
+- [ ] no refund endpoint on my side, only the `refund.processed` webhook
+- [ ] the worker logs to the console; structured logging (pino) would be better
+- [ ] haven't deployed it to Azure yet. The deploy job in the workflow is switched off until `AZURE_WEBAPP_NAME` is set
+- [ ] the integration tests use the in-memory repo; I'd like one test run against real SQL Server in CI
+
+## Folder layout
 
 ```
 src/
-  app.ts                 Express app factory (dependency injection)
-  server.ts / worker.ts  API process / background worker process
-  routes/                HTTP layer (payments, webhooks)
-  services/              Business logic (payment state machine)
-  repositories/          Data access: SQL Server + in-memory implementations
-  queue/                 Azure Service Bus + in-memory queue
-  security/              OIDC token verification, webhook signatures
-  db/                    Connection pool, schema, migration
-tests/                   Vitest + Supertest
-AGENT.md                 Rules and review checklist for AI coding agents
+  app.ts            builds the Express app (dependencies passed in, which makes testing easy)
+  server.ts         API process
+  worker.ts         queue consumer
+  routes/           payments + webhooks
+  services/         payment state machine
+  repositories/     SQL Server version + in-memory version
+  queue/            Service Bus + in-memory
+  security/         token checks, webhook signatures
+  db/               pool, schema.sql, migrate
+tests/
 ```
-
-## How AI agents were used
-
-Code and tests were generated with AI coding agents following [`AGENT.md`](AGENT.md), then reviewed
-against its security checklist (parameterised SQL, validation, auth, idempotency, no secrets in logs)
-before merging.
